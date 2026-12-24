@@ -16,6 +16,7 @@ app = Flask(__name__)
 CORS(app)
 
 DB_PATH = '/tmp/dotify.db'
+SC_CLIENT_ID = 'QhVEWrrJKvW4uSU5u5EoI0FTXYUGzy5k'
 
 def get_db():
     conn = sqlite3.connect(DB_PATH)
@@ -47,7 +48,7 @@ CACHE_TTL = 3600
 
 @app.route('/')
 def index():
-    return jsonify({'status': 'ok', 'youtube': True})
+    return jsonify({'status': 'ok', 'youtube': True, 'soundcloud': True})
 
 @app.route('/auth/register', methods=['POST'])
 def register():
@@ -225,6 +226,7 @@ def sync():
         'artists': [dict(a) for a in artists]
     })
 
+# ===== YOUTUBE =====
 @app.route('/youtube/search', methods=['POST'])
 def youtube_search():
     try:
@@ -258,7 +260,7 @@ def youtube_stream():
         video_id = data.get('video_id', '')
         if not video_id:
             return jsonify({'ok': False, 'error': 'empty video_id'}), 400
-        cached = _stream_cache.get(video_id)
+        cached = _stream_cache.get(f'yt_{video_id}')
         if cached and cached['expires_at'] > time.time():
             return jsonify({'ok': True, 'url': cached['url']})
         ydl_opts = {'quiet': True, 'no_warnings': True, 'format': 'bestaudio/best'}
@@ -267,7 +269,7 @@ def youtube_stream():
         url = info.get('url')
         if not url:
             return jsonify({'ok': False, 'error': 'no stream url'}), 500
-        _stream_cache[video_id] = {'url': url, 'expires_at': time.time() + CACHE_TTL}
+        _stream_cache[f'yt_{video_id}'] = {'url': url, 'expires_at': time.time() + CACHE_TTL}
         return jsonify({'ok': True, 'url': url})
     except Exception as e:
         log.error(f"YT stream error: {e}")
@@ -286,6 +288,76 @@ def youtube_lyrics():
             result = json.loads(resp.read().decode())
         return jsonify({'ok': True, 'synced': result.get('syncedLyrics'), 'plain': result.get('plainLyrics')})
     except Exception as e:
+        return jsonify({'ok': False, 'error': str(e)}), 500
+
+# ===== SOUNDCLOUD =====
+@app.route('/soundcloud/search', methods=['POST'])
+def soundcloud_search():
+    try:
+        data = request.json
+        query = data.get('query', '')
+        if not query:
+            return jsonify({'ok': False, 'error': 'empty query'}), 400
+        params = urllib.parse.urlencode({
+            'q': query,
+            'client_id': SC_CLIENT_ID,
+            'limit': 20,
+            'offset': 0,
+            'linked_partitioning': 1
+        })
+        url = f'https://api-v2.soundcloud.com/search?{params}'
+        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            results = json.loads(resp.read().decode())
+        tracks = []
+        for item in results.get('collection', []):
+            if item.get('kind') != 'track':
+                continue
+            track_id = item.get('id')
+            title = item.get('title', '')
+            artist = item.get('user', {}).get('username', '')
+            duration = item.get('duration', 0) // 1000
+            artwork = item.get('artwork_url', '')
+            if artwork and '-large' in artwork:
+                artwork = artwork.replace('-large', '-t500x500')
+            tracks.append({
+                'id': f'sc_{track_id}',
+                'soundcloud_track_id': str(track_id),
+                'soundcloud_permalink': item.get('permalink_url', ''),
+                'title': title,
+                'artist': artist,
+                'duration': duration,
+                'cover_url': artwork,
+                'source': 'soundcloud'
+            })
+        return jsonify({'ok': True, 'tracks': tracks})
+    except Exception as e:
+        log.error(f"SC search error: {e}")
+        return jsonify({'ok': False, 'error': str(e)}), 500
+
+@app.route('/soundcloud/stream', methods=['POST'])
+def soundcloud_stream():
+    try:
+        data = request.json
+        permalink = data.get('permalink', '')
+        track_id = data.get('track_id', '')
+        if not permalink and not track_id:
+            return jsonify({'ok': False, 'error': 'empty permalink and track_id'}), 400
+        cache_key = f'sc_{track_id or permalink}'
+        cached = _stream_cache.get(cache_key)
+        if cached and cached['expires_at'] > time.time():
+            return jsonify({'ok': True, 'url': cached['url']})
+        url_to_fetch = permalink if permalink else f'https://soundcloud.com/track/{track_id}'
+        ydl_opts = {'quiet': True, 'no_warnings': True, 'format': 'bestaudio/best'}
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url_to_fetch, download=False)
+        stream_url = info.get('url')
+        if not stream_url:
+            return jsonify({'ok': False, 'error': 'no stream url'}), 500
+        _stream_cache[cache_key] = {'url': stream_url, 'expires_at': time.time() + CACHE_TTL}
+        return jsonify({'ok': True, 'url': stream_url})
+    except Exception as e:
+        log.error(f"SC stream error: {e}")
         return jsonify({'ok': False, 'error': str(e)}), 500
 
 if __name__ == '__main__':
