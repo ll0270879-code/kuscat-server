@@ -4,6 +4,7 @@ import os
 import logging
 import json
 import time
+import sqlite3
 import yt_dlp
 import urllib.request
 import urllib.parse
@@ -14,41 +15,30 @@ log = logging.getLogger(__name__)
 app = Flask(__name__)
 CORS(app)
 
-DATABASE_URL = os.environ.get('DATABASE_URL')
+DB_PATH = '/tmp/dotify.db'
 
 def get_db():
-    import psycopg2
-    conn = psycopg2.connect(DATABASE_URL)
-    conn.autocommit = True
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
     return conn
 
 def init_db():
     try:
         conn = get_db()
         c = conn.cursor()
-        c.execute('''CREATE TABLE IF NOT EXISTS users (
-            id SERIAL PRIMARY KEY, username TEXT UNIQUE NOT NULL, password TEXT NOT NULL)''')
-        c.execute('''CREATE TABLE IF NOT EXISTS tracks (
-            id SERIAL PRIMARY KEY, title TEXT NOT NULL, artist TEXT NOT NULL,
-            duration INTEGER, cover_url TEXT, audio_url TEXT, source TEXT)''')
-        c.execute('''CREATE TABLE IF NOT EXISTS playlists (
-            id SERIAL PRIMARY KEY, user_id INTEGER NOT NULL, name TEXT NOT NULL)''')
-        c.execute('''CREATE TABLE IF NOT EXISTS playlist_tracks (
-            id SERIAL PRIMARY KEY, playlist_id INTEGER NOT NULL,
-            track_id INTEGER NOT NULL, position INTEGER)''')
-        c.execute('''CREATE TABLE IF NOT EXISTS favorites (
-            id SERIAL PRIMARY KEY, user_id INTEGER NOT NULL, track_id INTEGER NOT NULL,
-            UNIQUE(user_id, track_id))''')
-        c.execute('''CREATE TABLE IF NOT EXISTS downloads (
-            id SERIAL PRIMARY KEY, user_id INTEGER NOT NULL, track_id INTEGER NOT NULL,
-            UNIQUE(user_id, track_id))''')
-        c.execute('''CREATE TABLE IF NOT EXISTS subscribed_artists (
-            id SERIAL PRIMARY KEY, user_id INTEGER NOT NULL, artist_id TEXT NOT NULL,
-            artist_name TEXT NOT NULL, artist_image TEXT, UNIQUE(user_id, artist_id))''')
+        c.execute('CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, password TEXT NOT NULL)')
+        c.execute('CREATE TABLE IF NOT EXISTS tracks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, artist TEXT NOT NULL, duration INTEGER, cover_url TEXT, audio_url TEXT, source TEXT)')
+        c.execute('CREATE TABLE IF NOT EXISTS playlists (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, name TEXT NOT NULL)')
+        c.execute('CREATE TABLE IF NOT EXISTS playlist_tracks (id INTEGER PRIMARY KEY AUTOINCREMENT, playlist_id INTEGER NOT NULL, track_id INTEGER NOT NULL, position INTEGER)')
+        c.execute('CREATE TABLE IF NOT EXISTS favorites (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, track_id INTEGER NOT NULL, UNIQUE(user_id, track_id))')
+        c.execute('CREATE TABLE IF NOT EXISTS downloads (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, track_id INTEGER NOT NULL, UNIQUE(user_id, track_id))')
+        c.execute('CREATE TABLE IF NOT EXISTS subscribed_artists (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, artist_id TEXT NOT NULL, artist_name TEXT NOT NULL, artist_image TEXT, UNIQUE(user_id, artist_id))')
+        conn.commit()
         conn.close()
         log.info("DB OK")
     except Exception as e:
         log.error(f"DB ERROR: {e}")
+        raise
 
 init_db()
 
@@ -61,34 +51,34 @@ def index():
 
 @app.route('/auth/register', methods=['POST'])
 def register():
+    init_db()
     try:
         data = request.json
         username = data.get('username')
         password = data.get('password')
         conn = get_db()
-        c = conn.cursor()
-        c.execute('INSERT INTO users (username, password) VALUES (%s, %s) RETURNING id', (username, password))
-        user_id = c.fetchone()[0]
+        cursor = conn.execute('INSERT INTO users (username, password) VALUES (?, ?)', (username, password))
+        conn.commit()
+        user_id = cursor.lastrowid
         conn.close()
         return jsonify({'ok': True, 'user_id': user_id})
+    except sqlite3.IntegrityError:
+        return jsonify({'ok': False, 'error': 'username уже занят'}), 409
     except Exception as e:
-        if 'duplicate' in str(e).lower():
-            return jsonify({'ok': False, 'error': 'username уже занят'}), 409
         return jsonify({'ok': False, 'error': str(e)}), 500
 
 @app.route('/auth/login', methods=['POST'])
 def login():
+    init_db()
     try:
         data = request.json
         username = data.get('username')
         password = data.get('password')
         conn = get_db()
-        c = conn.cursor()
-        c.execute('SELECT id FROM users WHERE username=%s AND password=%s', (username, password))
-        row = c.fetchone()
+        user = conn.execute('SELECT id FROM users WHERE username=? AND password=?', (username, password)).fetchone()
         conn.close()
-        if row:
-            return jsonify({'ok': True, 'user_id': row[0]})
+        if user:
+            return jsonify({'ok': True, 'user_id': user['id']})
         return jsonify({'ok': False, 'error': 'неверный логин или пароль'}), 401
     except Exception as e:
         return jsonify({'ok': False, 'error': str(e)}), 500
@@ -97,32 +87,31 @@ def login():
 def search_tracks():
     q = request.args.get('q', '')
     conn = get_db()
-    c = conn.cursor()
-    c.execute('SELECT * FROM tracks WHERE title LIKE %s OR artist LIKE %s', (f'%{q}%', f'%{q}%'))
-    tracks = [{'id': r[0], 'title': r[1], 'artist': r[2], 'duration': r[3], 'cover_url': r[4], 'audio_url': r[5], 'source': r[6]} for r in c.fetchall()]
+    tracks = conn.execute('SELECT * FROM tracks WHERE title LIKE ? OR artist LIKE ?', (f'%{q}%', f'%{q}%')).fetchall()
     conn.close()
-    return jsonify(tracks)
+    return jsonify([dict(t) for t in tracks])
 
 @app.route('/favorites/add', methods=['POST'])
 def add_favorite():
+    init_db()
     try:
         data = request.json
         conn = get_db()
-        c = conn.cursor()
-        c.execute('INSERT INTO favorites (user_id, track_id) VALUES (%s, %s)', (data['user_id'], data['track_id']))
+        conn.execute('INSERT INTO favorites (user_id, track_id) VALUES (?, ?)', (data['user_id'], data['track_id']))
+        conn.commit()
         conn.close()
         return jsonify({'ok': True})
+    except sqlite3.IntegrityError:
+        return jsonify({'ok': False, 'error': 'уже в избранном'}), 409
     except Exception as e:
-        if 'duplicate' in str(e).lower():
-            return jsonify({'ok': False, 'error': 'уже в избранном'}), 409
         return jsonify({'ok': False, 'error': str(e)}), 500
 
 @app.route('/favorites/remove', methods=['POST'])
 def remove_favorite():
     data = request.json
     conn = get_db()
-    c = conn.cursor()
-    c.execute('DELETE FROM favorites WHERE user_id=%s AND track_id=%s', (data['user_id'], data['track_id']))
+    conn.execute('DELETE FROM favorites WHERE user_id=? AND track_id=?', (data['user_id'], data['track_id']))
+    conn.commit()
     conn.close()
     return jsonify({'ok': True})
 
@@ -130,29 +119,26 @@ def remove_favorite():
 def list_favorites():
     user_id = request.args.get('user_id')
     conn = get_db()
-    c = conn.cursor()
-    c.execute('SELECT t.* FROM tracks t JOIN favorites f ON t.id=f.track_id WHERE f.user_id=%s', (user_id,))
-    tracks = [{'id': r[0], 'title': r[1], 'artist': r[2], 'duration': r[3], 'cover_url': r[4], 'audio_url': r[5], 'source': r[6]} for r in c.fetchall()]
+    tracks = conn.execute('SELECT t.* FROM tracks t JOIN favorites f ON t.id=f.track_id WHERE f.user_id=?', (user_id,)).fetchall()
     conn.close()
-    return jsonify(tracks)
+    return jsonify([dict(t) for t in tracks])
 
 @app.route('/playlists/list', methods=['GET'])
 def list_playlists():
     user_id = request.args.get('user_id')
     conn = get_db()
-    c = conn.cursor()
-    c.execute('SELECT p.id, p.user_id, p.name, COUNT(pt.track_id) as track_count FROM playlists p LEFT JOIN playlist_tracks pt ON p.id=pt.playlist_id WHERE p.user_id=%s GROUP BY p.id', (user_id,))
-    playlists = [{'id': r[0], 'user_id': r[1], 'name': r[2], 'track_count': r[3]} for r in c.fetchall()]
+    playlists = conn.execute('SELECT p.*, COUNT(pt.track_id) as track_count FROM playlists p LEFT JOIN playlist_tracks pt ON p.id=pt.playlist_id WHERE p.user_id=? GROUP BY p.id', (user_id,)).fetchall()
     conn.close()
-    return jsonify(playlists)
+    return jsonify([dict(p) for p in playlists])
 
 @app.route('/playlists/create', methods=['POST'])
 def create_playlist():
+    init_db()
     data = request.json
     conn = get_db()
-    c = conn.cursor()
-    c.execute('INSERT INTO playlists (user_id, name) VALUES (%s, %s) RETURNING id', (data['user_id'], data['name']))
-    playlist_id = c.fetchone()[0]
+    cursor = conn.execute('INSERT INTO playlists (user_id, name) VALUES (?, ?)', (data['user_id'], data['name']))
+    conn.commit()
+    playlist_id = cursor.lastrowid
     conn.close()
     return jsonify({'ok': True, 'playlist_id': playlist_id})
 
@@ -160,58 +146,57 @@ def create_playlist():
 def add_track_to_playlist():
     data = request.json
     conn = get_db()
-    c = conn.cursor()
-    c.execute('SELECT COALESCE(MAX(position), 0) FROM playlist_tracks WHERE playlist_id=%s', (data['playlist_id'],))
-    max_pos = c.fetchone()[0]
-    c.execute('INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES (%s, %s, %s)', (data['playlist_id'], data['track_id'], max_pos + 1))
+    max_pos = conn.execute('SELECT MAX(position) FROM playlist_tracks WHERE playlist_id=?', (data['playlist_id'],)).fetchone()[0] or 0
+    conn.execute('INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES (?, ?, ?)', (data['playlist_id'], data['track_id'], max_pos + 1))
+    conn.commit()
     conn.close()
     return jsonify({'ok': True})
 
 @app.route('/downloads/add', methods=['POST'])
 def add_download():
+    init_db()
     try:
         data = request.json
         conn = get_db()
-        c = conn.cursor()
-        c.execute('INSERT INTO downloads (user_id, track_id) VALUES (%s, %s)', (data['user_id'], data['track_id']))
+        conn.execute('INSERT INTO downloads (user_id, track_id) VALUES (?, ?)', (data['user_id'], data['track_id']))
+        conn.commit()
         conn.close()
         return jsonify({'ok': True})
+    except sqlite3.IntegrityError:
+        return jsonify({'ok': False, 'error': 'уже скачано'}), 409
     except Exception as e:
-        if 'duplicate' in str(e).lower():
-            return jsonify({'ok': False, 'error': 'уже скачано'}), 409
         return jsonify({'ok': False, 'error': str(e)}), 500
 
 @app.route('/downloads/list', methods=['GET'])
 def list_downloads():
     user_id = request.args.get('user_id')
     conn = get_db()
-    c = conn.cursor()
-    c.execute('SELECT t.* FROM tracks t JOIN downloads d ON t.id=d.track_id WHERE d.user_id=%s', (user_id,))
-    tracks = [{'id': r[0], 'title': r[1], 'artist': r[2], 'duration': r[3], 'cover_url': r[4], 'audio_url': r[5], 'source': r[6]} for r in c.fetchall()]
+    tracks = conn.execute('SELECT t.* FROM tracks t JOIN downloads d ON t.id=d.track_id WHERE d.user_id=?', (user_id,)).fetchall()
     conn.close()
-    return jsonify(tracks)
+    return jsonify([dict(t) for t in tracks])
 
 @app.route('/artists/subscribe', methods=['POST'])
 def subscribe_artist():
+    init_db()
     try:
         data = request.json
         conn = get_db()
-        c = conn.cursor()
-        c.execute('INSERT INTO subscribed_artists (user_id, artist_id, artist_name, artist_image) VALUES (%s, %s, %s, %s)',
-                  (data['user_id'], data['artist_id'], data['artist_name'], data.get('artist_image', '')))
+        conn.execute('INSERT INTO subscribed_artists (user_id, artist_id, artist_name, artist_image) VALUES (?, ?, ?, ?)',
+                     (data['user_id'], data['artist_id'], data['artist_name'], data.get('artist_image', '')))
+        conn.commit()
         conn.close()
         return jsonify({'ok': True})
+    except sqlite3.IntegrityError:
+        return jsonify({'ok': False, 'error': 'уже подписан'}), 409
     except Exception as e:
-        if 'duplicate' in str(e).lower():
-            return jsonify({'ok': False, 'error': 'уже подписан'}), 409
         return jsonify({'ok': False, 'error': str(e)}), 500
 
 @app.route('/artists/unsubscribe', methods=['POST'])
 def unsubscribe_artist():
     data = request.json
     conn = get_db()
-    c = conn.cursor()
-    c.execute('DELETE FROM subscribed_artists WHERE user_id=%s AND artist_id=%s', (data['user_id'], data['artist_id']))
+    conn.execute('DELETE FROM subscribed_artists WHERE user_id=? AND artist_id=?', (data['user_id'], data['artist_id']))
+    conn.commit()
     conn.close()
     return jsonify({'ok': True})
 
@@ -219,27 +204,26 @@ def unsubscribe_artist():
 def list_subscribed_artists():
     user_id = request.args.get('user_id')
     conn = get_db()
-    c = conn.cursor()
-    c.execute('SELECT * FROM subscribed_artists WHERE user_id=%s', (user_id,))
-    artists = [{'id': r[0], 'user_id': r[1], 'artist_id': r[2], 'artist_name': r[3], 'artist_image': r[4]} for r in c.fetchall()]
+    artists = conn.execute('SELECT * FROM subscribed_artists WHERE user_id=?', (user_id,)).fetchall()
     conn.close()
-    return jsonify(artists)
+    return jsonify([dict(a) for a in artists])
 
 @app.route('/sync', methods=['GET'])
 def sync():
+    init_db()
     user_id = request.args.get('user_id')
     conn = get_db()
-    c = conn.cursor()
-    c.execute('SELECT track_id FROM favorites WHERE user_id=%s', (user_id,))
-    favorites = [{'track_id': r[0]} for r in c.fetchall()]
-    c.execute('SELECT p.id, p.user_id, p.name, COUNT(pt.track_id) as track_count FROM playlists p LEFT JOIN playlist_tracks pt ON p.id=pt.playlist_id WHERE p.user_id=%s GROUP BY p.id', (user_id,))
-    playlists = [{'id': r[0], 'user_id': r[1], 'name': r[2], 'track_count': r[3]} for r in c.fetchall()]
-    c.execute('SELECT track_id FROM downloads WHERE user_id=%s', (user_id,))
-    downloads = [{'track_id': r[0]} for r in c.fetchall()]
-    c.execute('SELECT * FROM subscribed_artists WHERE user_id=%s', (user_id,))
-    artists = [{'id': r[0], 'user_id': r[1], 'artist_id': r[2], 'artist_name': r[3], 'artist_image': r[4]} for r in c.fetchall()]
+    favorites = conn.execute('SELECT track_id FROM favorites WHERE user_id=?', (user_id,)).fetchall()
+    playlists = conn.execute('SELECT p.*, COUNT(pt.track_id) as track_count FROM playlists p LEFT JOIN playlist_tracks pt ON p.id=pt.playlist_id WHERE p.user_id=? GROUP BY p.id', (user_id,)).fetchall()
+    downloads = conn.execute('SELECT track_id FROM downloads WHERE user_id=?', (user_id,)).fetchall()
+    artists = conn.execute('SELECT * FROM subscribed_artists WHERE user_id=?', (user_id,)).fetchall()
     conn.close()
-    return jsonify({'favorites': favorites, 'playlists': playlists, 'downloads': downloads, 'artists': artists})
+    return jsonify({
+        'favorites': [dict(f) for f in favorites],
+        'playlists': [dict(p) for p in playlists],
+        'downloads': [dict(d) for d in downloads],
+        'artists': [dict(a) for a in artists]
+    })
 
 @app.route('/youtube/search', methods=['POST'])
 def youtube_search():
